@@ -16,6 +16,10 @@ use crate::filter::FilterLevel;
 use crate::portable_fs::FsLayer;
 
 pub(crate) struct DirWalker {
+    /// Root of the `PortableFs`. Filters and cache keys are relative to it.
+    base_dir: PathBuf,
+    /// Prefix removed from the paths reported to the caller, which are also
+    /// the keys of `lookup`. May be a directory below `base_dir`.
     strip_prefix: PathBuf,
     layer: Arc<FsLayer>,
     chunk_size: usize,
@@ -25,9 +29,17 @@ pub(crate) struct DirWalker {
     with_sha: bool,
 }
 
+fn strip_prefix<'a>(path: &'a StdPath, prefix: &StdPath) -> Result<&'a StdPath, Error> {
+    path.strip_prefix(prefix).map_err(|e| Error::Read {
+        what: "strip_prefix".into(),
+        how: e.to_string(),
+    })
+}
+
 impl DirWalker {
     #[allow(clippy::too_many_arguments)]
     pub fn create<P: AsRef<StdPath>>(
+        base_dir: P,
         strip_prefix: P,
         layer: Arc<FsLayer>,
         chunk_size: usize,
@@ -37,6 +49,7 @@ impl DirWalker {
         with_sha: bool,
     ) -> Self {
         Self {
+            base_dir: base_dir.as_ref().to_path_buf(),
             strip_prefix: strip_prefix.as_ref().to_path_buf(),
             layer,
             chunk_size,
@@ -50,17 +63,18 @@ impl DirWalker {
     #[allow(clippy::too_many_arguments)]
     pub async fn walk_dir<P: AsRef<StdPath>>(
         full_path: P,
-        strip_prefix: P,
+        base_dir: P,
         layer: Arc<FsLayer>,
         chunk_size: usize,
         max_depth: Option<usize>,
         with_sha: bool,
     ) -> Result<Vec<FileInfo>, Error> {
         let full_path = full_path.as_ref().to_path_buf();
-        let strip_prefix = strip_prefix.as_ref().to_path_buf();
+        let base_dir = base_dir.as_ref().to_path_buf();
         let mut items = Vec::with_capacity(chunk_size);
         let dir_walker = DirWalker::create(
-            strip_prefix,
+            base_dir.clone(),
+            base_dir,
             layer,
             chunk_size,
             max_depth,
@@ -138,18 +152,12 @@ impl DirWalker {
             })?;
             let entry_path = entry.path();
 
-            let relative_path = entry_path
-                .strip_prefix(&self.strip_prefix)
-                .map_err(|e| Error::Read {
-                    what: "strip_prefix".into(),
-                    how: e.to_string(),
-                })?
-                .to_owned();
-            let portable_path = Path::try_from(&relative_path)?;
+            let base_relative_path = strip_prefix(&entry_path, &self.base_dir)?;
+            let reported_path = strip_prefix(&entry_path, &self.strip_prefix)?;
             let stats = lookup_or_load(
                 self.layer.clone(),
                 &entry_path,
-                &portable_path,
+                &Path::try_from(base_relative_path)?,
                 self.with_sha,
             )
             .await?;
@@ -159,21 +167,21 @@ impl DirWalker {
                 .filter_set
                 .read()
                 .unwrap()
-                .matches(&relative_path, is_dir)
+                .matches(base_relative_path, is_dir)
                 .unwrap();
             if filter_level == FilterLevel::Deny {
                 continue;
             } else if filter_level == FilterLevel::Allow {
                 let skip_push = self
                     .lookup
-                    .get(&relative_path)
+                    .get(reported_path)
                     .map(|s| s == &stats)
                     .unwrap_or(false);
                 if !skip_push {
                     self.push_and_send(
                         chunks,
                         FileInfo {
-                            path: portable_path,
+                            path: Path::try_from(reported_path)?,
                             stats,
                         },
                     )

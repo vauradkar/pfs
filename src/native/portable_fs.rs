@@ -159,6 +159,7 @@ impl PortableFs {
             delta.base_dir
         );
         let dir_walker = DirWalker::create(
+            self.base_dir.clone(),
             strip_prefix,
             self.layer.clone(),
             chunk_size,
@@ -461,6 +462,53 @@ mod tests {
         assert!(expected_files.is_empty());
         assert!(sync_items.is_empty());
     }
+
+    #[tokio::test]
+    async fn test_exchange_deltas_nested_respects_deny() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.deny_path("dir1/dir2");
+
+        let (files, _) = get_deltas_with("dir1/dir2", vec![], &fs).await;
+        assert!(files.is_empty(), "denied files returned: {files:?}");
+    }
+
+    #[tokio::test]
+    async fn test_exchange_deltas_nested_respects_allow() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.allow_path("dir1/dir2");
+
+        // Reported paths are relative to the parent of the requested directory.
+        let (files, items) = get_deltas_with("dir1/dir2", vec![], &fs).await;
+        let expected: HashSet<String> = ["dir2/file4.txt", "dir2/dir_empty1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(files, expected);
+
+        // Sending the same items back matches everything on disk.
+        let (files, _) = get_deltas_with("dir1/dir2", items, &fs).await;
+        assert!(files.is_empty(), "unchanged files resent: {files:?}");
+    }
+
+    #[tokio::test]
+    async fn test_exchange_deltas_nested_does_not_mix_cache_entries() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let base = root.root.path();
+        std::fs::create_dir(base.join("dir2")).unwrap();
+        std::fs::write(base.join("dir2/file4.txt"), b"top level").unwrap();
+        let fs = PortableFs::with_cache(base.to_path_buf());
+
+        // Caches dir1/dir2/file4.txt (empty), reported as dir2/file4.txt.
+        get_deltas_with("dir1/dir2", vec![], &fs).await;
+
+        let path = Path::try_from(["dir2"].as_slice()).unwrap();
+        let dir = fs.read_dir(&path, true).await.unwrap();
+        assert_eq!(dir.items.len(), 1);
+        assert_eq!(dir.items[0].stats.size, 9);
+    }
+
     #[tokio::test]
     async fn test_exchange_deltas_none_sha_in_delta() {
         let root = TestRoot::new(std::thread::current().name()).await.unwrap();
