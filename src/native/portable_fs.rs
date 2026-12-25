@@ -15,6 +15,7 @@ use crate::Path;
 use crate::PortableFs;
 use crate::RecursiveDirList;
 use crate::cache::Cache;
+use crate::filter::FilterLevel;
 use crate::portable_fs::FsLayer;
 
 pub(crate) async fn lookup_or_load(
@@ -173,6 +174,26 @@ impl PortableFs {
         }
     }
 
+    /// Returns `Error::InvalidPath` unless the filters allow the file `path`.
+    ///
+    /// Must be called before touching the filesystem, so that callers cannot
+    /// learn whether a denied file exists.
+    fn check_file_allowed(&self, path: &Path) -> Result<(), Error> {
+        let level = self
+            .layer
+            .filter_set
+            .read()
+            .unwrap()
+            .matches(self.as_relative_path(path), false)?;
+        if level == FilterLevel::Allow {
+            Ok(())
+        } else {
+            Err(Error::InvalidPath {
+                what: format!("path is denied by filters: {path}"),
+            })
+        }
+    }
+
     async fn create_all(&self, path: &Path) -> Result<(), String> {
         let full_path = self.as_abs_path(path);
         tokio::fs::create_dir_all(&full_path).await.map_err(|e| {
@@ -183,7 +204,8 @@ impl PortableFs {
     }
 
     /// Writes data to a file at the specified path, optionally overwriting if
-    /// the file exists.
+    /// the file exists. Fails with `Error::InvalidPath` if the filters deny
+    /// the path.
     ///
     /// # Arguments
     /// * `path` - The path to the file to write.
@@ -202,6 +224,7 @@ impl PortableFs {
     ) -> Result<(), Error> {
         use crate::utils::parse_system_time;
 
+        self.check_file_allowed(path)?;
         let full_path = self.as_abs_path(path);
         if full_path.exists() && !overwrite {
             return Err(Error::FileExists(full_path.to_string_lossy().to_string()));
@@ -245,7 +268,10 @@ impl PortableFs {
     }
 
     /// Deletes the file at the specified path.
+    ///
+    /// Fails with `Error::InvalidPath` if the filters deny the path.
     pub async fn delete_file(&self, path: &Path) -> Result<(), Error> {
+        self.check_file_allowed(path)?;
         let full_path = self.as_abs_path(path);
         let metadata = if let Ok(m) = full_path.metadata() {
             m
@@ -269,7 +295,10 @@ impl PortableFs {
     }
 
     /// Reads the contents of the file at the specified path.
+    ///
+    /// Fails with `Error::InvalidPath` if the filters deny the path.
     pub async fn read_file(&self, path: &Path) -> Result<Vec<u8>, Error> {
+        self.check_file_allowed(path)?;
         let full_path = self.as_abs_path(path);
         let metadata = if let Ok(m) = full_path.metadata() {
             m
@@ -639,6 +668,87 @@ mod tests {
 
         // Assert the file no longer exists
         assert!(!full_path.exists());
+    }
+
+    /// Asserts that read, write and delete of the existing file `path` are all
+    /// rejected by the filters and leave the file untouched.
+    async fn assert_file_ops_denied(fs: &PortableFs, path: &Path) {
+        let full_path = fs.as_abs_path(path);
+        std::fs::write(&full_path, b"original").unwrap();
+        let stats = FileStat::from_path(&full_path, true).await.unwrap();
+
+        let denied = |e: Error| matches!(e, Error::InvalidPath { .. });
+        assert!(denied(fs.read_file(path).await.unwrap_err()));
+        assert!(denied(
+            fs.write(path, b"changed", true, &stats).await.unwrap_err()
+        ));
+        assert!(denied(fs.delete_file(path).await.unwrap_err()));
+        assert_eq!(std::fs::read(&full_path).unwrap(), b"original");
+    }
+
+    async fn assert_file_ops_allowed(fs: &PortableFs, path: &Path) {
+        write_file(fs, path, b"data").await;
+        assert_eq!(fs.read_file(path).await.unwrap(), b"data");
+        fs.delete_file(path).await.unwrap();
+        assert!(!fs.as_abs_path(path).exists());
+    }
+
+    #[tokio::test]
+    async fn test_file_ops_respect_denied_path() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.deny_path("dir1/dir2");
+
+        let denied = Path::try_from(["dir1", "dir2", "file4.txt"].as_slice()).unwrap();
+        assert_file_ops_denied(&fs, &denied).await;
+        let allowed = Path::try_from(["dir1", "file3.txt"].as_slice()).unwrap();
+        assert_file_ops_allowed(&fs, &allowed).await;
+    }
+
+    #[tokio::test]
+    async fn test_file_ops_respect_allowed_path() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.allow_path("dir1");
+
+        let denied = Path::try_from(["dir3", "file6.txt"].as_slice()).unwrap();
+        assert_file_ops_denied(&fs, &denied).await;
+        let allowed = Path::try_from(["dir1", "file3.txt"].as_slice()).unwrap();
+        assert_file_ops_allowed(&fs, &allowed).await;
+    }
+
+    #[tokio::test]
+    async fn test_file_ops_respect_extension_and_filename() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let denied = Path::try_from(["dir1", "file7.md"].as_slice()).unwrap();
+        let allowed = Path::try_from(["dir1", "file3.txt"].as_slice()).unwrap();
+
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.allow_extension("txt");
+        assert_file_ops_denied(&fs, &denied).await;
+        assert_file_ops_allowed(&fs, &allowed).await;
+
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.allow_filename("file3.txt");
+        assert_file_ops_denied(&fs, &denied).await;
+        assert_file_ops_allowed(&fs, &allowed).await;
+    }
+
+    #[tokio::test]
+    async fn test_denied_write_creates_nothing() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let mut fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        fs.deny_path("private");
+
+        let path = Path::try_from(["private", "sub", "new.txt"].as_slice()).unwrap();
+        let stats = FileStat {
+            size: 4,
+            mtime: format_system_time(SystemTime::now()),
+            is_directory: false,
+            sha256: None,
+        };
+        assert!(fs.write(&path, b"data", false, &stats).await.is_err());
+        assert!(!root.root.path().join("private").exists());
     }
 
     fn check_len(cache: &dyn Cache, expected_len: u64) {
