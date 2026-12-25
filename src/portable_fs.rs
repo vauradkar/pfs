@@ -31,10 +31,34 @@ impl FsLayer {
     }
 }
 
-/// Represents a filesystem rooted at a relative base directory.
+/// Makes `base_dir` absolute, so that a later change of the process's working
+/// directory cannot move the root of the filesystem. An empty path means the
+/// current directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn absolute_base_dir(base_dir: PathBuf) -> PathBuf {
+    let base_dir = if base_dir.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        base_dir
+    };
+    std::path::absolute(&base_dir).unwrap_or_else(|e| {
+        panic!(
+            "failed to make base directory {} absolute: {e}",
+            base_dir.display()
+        )
+    })
+}
+
+/// There is no working directory to resolve against on wasm32.
+#[cfg(target_arch = "wasm32")]
+fn absolute_base_dir(base_dir: PathBuf) -> PathBuf {
+    base_dir
+}
+
+/// Represents a filesystem rooted at a base directory.
 #[derive(Clone)]
 pub struct PortableFs {
-    // The relative path from the base directory.
+    // Root of the filesystem. Always absolute, except on wasm32.
     pub(crate) base_dir: PathBuf,
     pub(crate) layer: Arc<FsLayer>,
 }
@@ -42,12 +66,18 @@ pub struct PortableFs {
 impl PortableFs {
     fn with(base_dir: PathBuf, cache: Box<dyn Cache>) -> Self {
         PortableFs {
-            base_dir,
+            base_dir: absolute_base_dir(base_dir),
             layer: Arc::new(FsLayer::new(cache, FilterSet::new())),
         }
     }
 
     /// creates portable fs with cache
+    ///
+    /// A relative `base_dir` is resolved against the current working
+    /// directory once, here.
+    ///
+    /// # Panics
+    /// If `base_dir` is relative and the working directory is unavailable.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_cache(base_dir: PathBuf) -> Self {
         Self::with(
@@ -57,6 +87,12 @@ impl PortableFs {
     }
 
     /// creates portable fs with out cache
+    ///
+    /// A relative `base_dir` is resolved against the current working
+    /// directory once, here.
+    ///
+    /// # Panics
+    /// If `base_dir` is relative and the working directory is unavailable.
     pub fn without_cache(base_dir: PathBuf) -> Self {
         Self::with(
             base_dir,
