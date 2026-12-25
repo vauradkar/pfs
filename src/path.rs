@@ -136,8 +136,7 @@ impl Path {
     /// a `FileStat`, otherwise an `Error::InvalidPath` is returned.
     #[cfg(not(target_arch = "wasm32"))]
     async fn get_file_stat(&self, base_dir: &StdPath) -> Result<FileStat, Error> {
-        let path: PathBuf = base_dir.into();
-        self.append_to(&path);
+        let path = self.append_to(base_dir);
         if path.exists() {
             Ok(FileStat::from_path(path.as_path(), true).await?)
         } else {
@@ -465,5 +464,34 @@ mod tests {
             assert!(full.starts_with(base), "{c:?} -> {}", full.display());
             assert_eq!(full.strip_prefix(base).unwrap().components().count(), 2);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn lookup_returns_stats_of_requested_path() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::write(root.path().join("dir/file.txt"), b"hello").unwrap();
+
+        let path = Path::try_from(["dir", "file.txt"].as_slice()).unwrap();
+        let info = path.lookup(root.path()).await.unwrap();
+        assert_eq!(info.path, path);
+        assert!(!info.stats.is_directory);
+        assert_eq!(info.stats.size, 5);
+        assert!(info.stats.sha256.is_some());
+
+        let dir = Path::try_from(["dir"].as_slice()).unwrap();
+        assert!(dir.lookup(root.path()).await.unwrap().stats.is_directory);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn lookup_fails_for_missing_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = Path::try_from(["missing.txt"].as_slice()).unwrap();
+        assert!(matches!(
+            path.lookup(root.path()).await,
+            Err(crate::Error::InvalidPath { .. })
+        ));
     }
 }
