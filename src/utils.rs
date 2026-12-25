@@ -178,14 +178,9 @@ pub fn is_valid_filename(filename: &str) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or(filename);
 
-    if WINDOWS_RESERVED_NAMES
+    !WINDOWS_RESERVED_NAMES
         .iter()
         .any(|&reserved| stem.eq_ignore_ascii_case(reserved))
-    {
-        return false;
-    }
-
-    true
 }
 
 #[cfg(test)]

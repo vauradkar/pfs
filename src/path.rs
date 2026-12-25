@@ -91,11 +91,11 @@ impl Display for Path {
     /// Format the portable `Path` for display by converting it into a
     /// platform `PathBuf` and delegating to its display implementation.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for i in 0..self.components.len().saturating_sub(1) {
-            write!(f, "{}{}", self.components[i], std::path::MAIN_SEPARATOR_STR)?;
-        }
-        if !self.components.is_empty() {
-            write!(f, "{}", self.components.last().unwrap())?;
+        if let Some((last, prefix)) = self.components.split_last() {
+            for component in prefix {
+                write!(f, "{}{}", component, std::path::MAIN_SEPARATOR_STR)?;
+            }
+            write!(f, "{}", last)?;
         }
         Ok(())
     }

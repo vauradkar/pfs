@@ -2,7 +2,6 @@
 authors = ["Vikram Auradkar <vikram.auradkar@gmail.com>"]
 description = "A portable, crass-platform, serializable representation of contained file system"
 edition = "2024"
-homepage = "https://github.com/vauradkar/pfs"
 keywords = ["cross-platform", "filesystem", "portable", "serialization", "virtual-fs"]
 license = "MIT OR Apache-2.0"
 name = "pfs"
@@ -18,7 +17,7 @@ utoipa = ["dep:utoipa"]
 
 [lints.rust]
 missing_docs = { level = "warn" }
-rust-2024-compatibility = { level = "warn" }
+rust_2024_compatibility = { level = "warn" }
 unsafe_code = { level = "warn" }
 
 [dependencies]
