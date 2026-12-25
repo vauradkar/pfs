@@ -279,6 +279,24 @@ mod tests {
     }
 
     #[test]
+    fn test_format_file_size() {
+        const KB: u64 = 1024;
+        const TB: u64 = KB * KB * KB * KB;
+        for (size, expected) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (KB, "1.0 KB"),
+            (KB + KB / 2, "1.5 KB"),
+            (KB * KB, "1.0 MB"),
+            (KB * KB * KB, "1.0 GB"),
+            (TB, "1.0 TB"),
+            (2048 * TB, "2048.0 TB"),
+        ] {
+            assert_eq!(format_file_size(size), expected);
+        }
+    }
+
+    #[test]
     fn test_sanitize_keeps_names_at_the_limit() {
         for name in ["a".repeat(255), format!("{}.txt", "a".repeat(251))] {
             assert_eq!(sanitize_filename(&name, '_'), name);

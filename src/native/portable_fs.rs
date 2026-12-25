@@ -670,6 +670,47 @@ mod tests {
         assert!(!full_path.exists());
     }
 
+    #[tokio::test]
+    async fn test_write_without_overwrite() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let fs = PortableFs::with_cache(root.root.path().to_path_buf());
+        let path = Path::try_from(["dir1", "new.txt"].as_slice()).unwrap();
+        let full_path = fs.as_abs_path(&path);
+        let stats = FileStat {
+            size: 5,
+            mtime: format_system_time(SystemTime::now()),
+            is_directory: false,
+            sha256: None,
+        };
+
+        // A new file can be created, but not replaced.
+        fs.write(&path, b"first", false, &stats).await.unwrap();
+        assert_eq!(std::fs::read(&full_path).unwrap(), b"first");
+        let err = fs.write(&path, b"other", false, &stats).await.unwrap_err();
+        assert!(matches!(err, Error::FileExists(_)), "{err}");
+        assert_eq!(std::fs::read(&full_path).unwrap(), b"first");
+
+        fs.write(&path, b"other", true, &stats).await.unwrap();
+        assert_eq!(std::fs::read(&full_path).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn test_read_and_delete_reject_missing_file_and_directory() {
+        let root = TestRoot::new(std::thread::current().name()).await.unwrap();
+        let fs = PortableFs::with_cache(root.root.path().to_path_buf());
+
+        for (name, message) in [
+            ("missing.txt", "File does not exist"),
+            ("dir1", "Path is a directory"),
+        ] {
+            let path = Path::try_from([name].as_slice()).unwrap();
+            let expected = Error::InvalidArgument(message.to_string());
+            assert_eq!(fs.read_file(&path).await.unwrap_err(), expected);
+            assert_eq!(fs.delete_file(&path).await.unwrap_err(), expected);
+        }
+        assert!(root.root.path().join("dir1/file3.txt").exists());
+    }
+
     /// Asserts that read, write and delete of the existing file `path` are all
     /// rejected by the filters and leave the file untouched.
     async fn assert_file_ops_denied(fs: &PortableFs, path: &Path) {

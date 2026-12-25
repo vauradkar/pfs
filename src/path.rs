@@ -544,6 +544,36 @@ mod tests {
     }
 
     #[test]
+    fn join_appends_all_components() {
+        let ab = Path::try_from(["a", "b"].as_slice()).unwrap();
+        let c = Path::try_from(["c"].as_slice()).unwrap();
+        assert_eq!(
+            ab.join(&c),
+            Path::try_from(["a", "b", "c"].as_slice()).unwrap()
+        );
+        assert_eq!(ab.join(&Path::empty()), ab);
+        assert_eq!(Path::empty().join(&ab), ab);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn is_valid_checks_existence() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::write(root.path().join("dir/file.txt"), b"").unwrap();
+
+        for (components, exists) in [
+            (["dir", "file.txt"].as_slice(), true),
+            (["dir"].as_slice(), true),
+            (["file.txt"].as_slice(), false),
+            (["dir", "missing.txt"].as_slice(), false),
+        ] {
+            let path = Path::try_from(components).unwrap();
+            assert_eq!(path.is_valid(root.path()), exists, "{path}");
+        }
+    }
+
+    #[test]
     fn try_from_std_path_rejects_parent_dir() {
         for p in ["..", "../a", "a/..", "a/../../b", "/a/../b"] {
             assert!(Path::try_from(StdPath::new(p)).is_err(), "accepted {p:?}");
