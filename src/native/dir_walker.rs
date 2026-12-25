@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_recursion::async_recursion;
 use futures_lite::StreamExt;
+use log::warn;
 use tokio::sync::mpsc::Sender;
 
 use super::portable_fs::lookup_or_load;
@@ -154,13 +155,20 @@ impl DirWalker {
 
             let base_relative_path = strip_prefix(&entry_path, &self.base_dir)?;
             let reported_path = strip_prefix(&entry_path, &self.strip_prefix)?;
-            let stats = lookup_or_load(
-                self.layer.clone(),
-                &entry_path,
-                &Path::try_from(base_relative_path)?,
-                self.with_sha,
-            )
-            .await?;
+            // On Windows a directory can hold names that a `Path` rejects.
+            // Skip those rather than failing the whole walk.
+            let (cache_key, portable_path) = match (
+                Path::try_from(base_relative_path),
+                Path::try_from(reported_path),
+            ) {
+                (Ok(key), Ok(path)) => (key, path),
+                (Err(e), _) | (_, Err(e)) => {
+                    warn!("skipping {}: {e}", entry_path.display());
+                    continue;
+                }
+            };
+            let stats =
+                lookup_or_load(self.layer.clone(), &entry_path, &cache_key, self.with_sha).await?;
             let is_dir = stats.is_directory;
             let filter_level = self
                 .layer
@@ -181,7 +189,7 @@ impl DirWalker {
                     self.push_and_send(
                         chunks,
                         FileInfo {
-                            path: Path::try_from(reported_path)?,
+                            path: portable_path,
                             stats,
                         },
                     )

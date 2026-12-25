@@ -17,6 +17,35 @@ use crate::FileStat;
 use crate::errors::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::file::FileInfo;
+use crate::utils::WINDOWS_RESERVED_NAMES;
+
+/// Device names Windows reserves in addition to [`WINDOWS_RESERVED_NAMES`].
+/// It treats superscript digits like the plain ones.
+const WINDOWS_EXTRA_DEVICE_NAMES: &[&str] = &[
+    "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+];
+
+/// Whether Windows may resolve `component` to something other than a file or
+/// directory with exactly that name:
+/// * trailing dots and spaces are stripped,
+/// * `:` introduces a drive or an alternate data stream,
+/// * device names such as `NUL` open the device, in any directory and with any
+///   extension.
+///
+/// This doesn't depend on the current platform; callers decide whether the
+/// result matters.
+fn is_unsafe_on_windows(component: &str) -> bool {
+    if component.ends_with(['.', ' ']) || component.contains(':') {
+        return true;
+    }
+    // Windows ignores everything after the first dot, and spaces before it.
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches(' ');
+    WINDOWS_RESERVED_NAMES
+        .iter()
+        .chain(WINDOWS_EXTRA_DEVICE_NAMES)
+        .any(|name| stem.eq_ignore_ascii_case(name))
+}
 
 /// Checks that `component` is a single, plain path component.
 ///
@@ -24,12 +53,14 @@ use crate::file::FileInfo;
 /// stay inside it. Empty components, `.`, `..`, components containing a
 /// separator (`/` or `\`) and anything the platform does not treat as a single
 /// normal component (for example an absolute path or a Windows drive prefix
-/// such as `C:`) are rejected.
+/// such as `C:`) are rejected. On Windows, so are names it would resolve to
+/// something else; see [`is_unsafe_on_windows`].
 pub(crate) fn validate_component(component: &str) -> Result<(), Error> {
     let mut parts = StdPath::new(component).components();
     let is_plain = !component.contains(['/', '\\'])
         && matches!(parts.next(), Some(Component::Normal(c)) if c == component)
-        && parts.next().is_none();
+        && parts.next().is_none()
+        && !(cfg!(windows) && is_unsafe_on_windows(component));
     if is_plain {
         Ok(())
     } else {
@@ -250,7 +281,8 @@ impl TryFrom<&StdPath> for Path {
     ///
     /// This will reject paths containing `..` or a Windows prefix (such as
     /// `C:`), and paths that are just `.`. Root and `.` components are
-    /// stripped. Non-UTF8 components will be skipped.
+    /// stripped. Non-UTF8 components will be skipped. On Windows, device names
+    /// and names containing `:` or ending in a dot or space are rejected.
     fn try_from(path: &StdPath) -> Result<Self, Self::Error> {
         if path.as_os_str() == "." {
             return Err(Error::InvalidArgument(
@@ -262,6 +294,11 @@ impl TryFrom<&StdPath> for Path {
             match comp {
                 Component::Normal(s) => {
                     if let Some(s) = s.to_str() {
+                        if cfg!(windows) && is_unsafe_on_windows(s) {
+                            return Err(Error::InvalidArgument(format!(
+                                "Invalid path component: {s:?}"
+                            )));
+                        }
                         components.push(s.to_string());
                     }
                 }
@@ -283,6 +320,7 @@ impl TryFrom<&StdPath> for Path {
 mod tests {
     use std::path::Path as StdPath;
 
+    use super::is_unsafe_on_windows;
     use super::validate_component;
     use crate::Path;
 
@@ -312,12 +350,59 @@ mod tests {
         "file.txt",
         ".hidden",
         "..a",
+        #[cfg(not(windows))]
         "a..",
+        #[cfg(not(windows))]
         "...",
         "with space",
         "ünïcödé",
         #[cfg(not(windows))]
         "a:b",
+        #[cfg(not(windows))]
+        "NUL",
+    ];
+
+    const UNSAFE_ON_WINDOWS: &[&str] = &[
+        // Trailing dots and spaces
+        "...",
+        ".. ",
+        "a.",
+        "a ",
+        "a. .",
+        // Drives and alternate data streams
+        "C:",
+        "a:b",
+        "secret.txt:stream",
+        "secret.txt::$DATA",
+        // Devices
+        "NUL",
+        "nul",
+        "CON",
+        "PRN",
+        "AUX",
+        "COM1",
+        "LPT9",
+        "COM¹",
+        "conin$",
+        "CONOUT$",
+        "NUL.txt",
+        "nul.tar.gz",
+        "NUL .txt",
+    ];
+
+    const SAFE_ON_WINDOWS: &[&str] = &[
+        "a",
+        "file.txt",
+        ".hidden",
+        "..a",
+        "with space",
+        "ünïcödé",
+        "null",
+        "console.log",
+        "COM",
+        "COM10",
+        "my.nul",
+        "auxiliary.txt",
     ];
 
     fn from_json(components: &[&str]) -> Result<Path, serde_json::Error> {
@@ -356,6 +441,31 @@ mod tests {
     fn validate_component_rejects_escaping_components() {
         for c in ESCAPING_COMPONENTS {
             assert!(validate_component(c).is_err(), "accepted {c:?}");
+        }
+    }
+
+    #[test]
+    fn detects_names_unsafe_on_windows() {
+        for c in UNSAFE_ON_WINDOWS {
+            assert!(is_unsafe_on_windows(c), "accepted {c:?}");
+        }
+        for c in SAFE_ON_WINDOWS {
+            assert!(!is_unsafe_on_windows(c), "rejected {c:?}");
+        }
+    }
+
+    /// Names unsafe on Windows are rejected there by every way of building a
+    /// `Path`, and remain usable elsewhere.
+    #[test]
+    fn windows_names_are_rejected_only_on_windows() {
+        for c in UNSAFE_ON_WINDOWS {
+            let ok = !cfg!(windows);
+            assert_eq!(validate_component(c).is_ok(), ok, "{c:?}");
+            assert_eq!(Path::try_from(["a", c].as_slice()).is_ok(), ok, "{c:?}");
+            assert_eq!(from_json(&["a", c]).is_ok(), ok, "{c:?}");
+            assert_eq!(Path::empty().push(c).is_ok(), ok, "{c:?}");
+            let std_path = StdPath::new("a").join(c);
+            assert_eq!(Path::try_from(std_path.as_path()).is_ok(), ok, "{c:?}");
         }
     }
 
