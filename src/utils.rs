@@ -13,6 +13,9 @@ pub(crate) static WINDOWS_RESERVED_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+/// Longest filename, in bytes, that is valid across platforms.
+const MAX_FILENAME_LEN: usize = 255;
+
 /// Formats a `SystemTime` into a RFC 3339 - Z format.
 /// For example "2018-01-26T18:30:09.453Z"
 pub fn format_system_time(time: SystemTime) -> String {
@@ -52,6 +55,16 @@ pub fn format_file_size(size: u64) -> String {
     } else {
         format!("{:.1} {}", size, UNITS[unit_index])
     }
+}
+
+/// Returns the longest prefix of `s` that fits in `max_len` bytes without
+/// splitting a character.
+fn truncate_to_bytes(s: &str, max_len: usize) -> &str {
+    let mut end = max_len.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Sanitizes a filename to be valid for Windows, macOS, and Linux platforms.
@@ -123,15 +136,22 @@ pub fn sanitize_filename(filename: &str, replacement: char) -> String {
     }
 
     // Ensure filename isn't too long (255 bytes is a common limit)
-    if sanitized.len() > 255 {
-        // Try to preserve the extension
-        if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
-            let max_stem_len = 255 - extension.len() - 1; // -1 for the dot
-            let truncated_stem = stem.chars().take(max_stem_len).collect::<String>();
-            sanitized = format!("{}.{}", truncated_stem, extension);
-        } else {
-            sanitized = sanitized.chars().take(255).collect();
-        }
+    if sanitized.len() > MAX_FILENAME_LEN {
+        // Try to preserve the extension, if that leaves room for some of the stem
+        let with_extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|extension| {
+                let max_stem_len = MAX_FILENAME_LEN.checked_sub(extension.len() + 1)?;
+                let stem = truncate_to_bytes(stem, max_stem_len);
+                (!stem.is_empty()).then(|| format!("{stem}.{extension}"))
+            });
+        sanitized = with_extension.unwrap_or_else(|| {
+            // Cutting the name can expose a trailing space or dot
+            truncate_to_bytes(&sanitized, MAX_FILENAME_LEN)
+                .trim_end_matches([' ', '.'])
+                .to_string()
+        });
     }
 
     sanitized
@@ -149,7 +169,7 @@ pub fn is_valid_filename(filename: &str) -> bool {
     const INVALID_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
     // Check if empty or too long
-    if filename.is_empty() || filename.len() > 255 {
+    if filename.is_empty() || filename.len() > MAX_FILENAME_LEN {
         return false;
     }
 
@@ -256,5 +276,52 @@ mod tests {
         assert_eq!(sanitize_filename("", '_'), "unnamed_");
         assert_eq!(sanitize_filename("...", '_'), "unnamed_");
         assert_eq!(sanitize_filename("   ", '_'), "unnamed_");
+    }
+
+    #[test]
+    fn test_sanitize_keeps_names_at_the_limit() {
+        for name in ["a".repeat(255), format!("{}.txt", "a".repeat(251))] {
+            assert_eq!(sanitize_filename(&name, '_'), name);
+        }
+    }
+
+    #[test]
+    fn test_sanitize_truncates_long_names() {
+        assert_eq!(sanitize_filename(&"a".repeat(300), '_'), "a".repeat(255));
+        assert_eq!(
+            sanitize_filename(&format!("{}.txt", "a".repeat(300)), '_'),
+            format!("{}.txt", "a".repeat(251))
+        );
+    }
+
+    #[test]
+    fn test_sanitize_truncates_by_bytes() {
+        // 'é' is two bytes, so an odd limit leaves one byte unused.
+        assert_eq!(sanitize_filename(&"é".repeat(200), '_'), "é".repeat(127));
+        assert_eq!(
+            sanitize_filename(&format!("{}.txt", "é".repeat(200)), '_'),
+            format!("{}.txt", "é".repeat(125))
+        );
+    }
+
+    #[test]
+    fn test_sanitize_long_extension() {
+        // No room for a stem next to the extension: the whole name is cut.
+        for ext_len in [254, 255, 300] {
+            let name = format!("ab.{}", "x".repeat(ext_len));
+            assert_eq!(sanitize_filename(&name, '_'), name[..255]);
+        }
+        // The one byte left for the stem can't hold its first character.
+        let name = format!("é.{}", "x".repeat(253));
+        assert_eq!(sanitize_filename(&name, '_'), name[..255]);
+    }
+
+    #[test]
+    fn test_sanitize_truncation_leaves_no_trailing_space_or_dot() {
+        for c in [' ', '.'] {
+            let name = format!("{}{c}{}", "a".repeat(254), "é".repeat(200));
+            let sanitized = sanitize_filename(&name, '_');
+            assert!(is_valid_filename(&sanitized), "{sanitized:?}");
+        }
     }
 }
