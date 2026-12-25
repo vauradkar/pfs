@@ -1,4 +1,5 @@
 //! A helper modeule to build sha256 strings
+use std::fmt::Write as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,9 +43,17 @@ pub trait Sha256String {
     fn sha256_string(self) -> impl std::future::Future<Output = Result<String, Error>> + Send;
 }
 
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 impl Sha256String for Sha256 {
     async fn sha256_string(self) -> Result<String, Error> {
-        Ok(format!("{:x}", self.finalize()))
+        Ok(encode_hex_lower(&self.finalize()))
     }
 }
 

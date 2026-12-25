@@ -369,6 +369,6 @@ mod cross_check {
             hasher.update(&buffer[..n]);
         }
 
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(crate::hash::encode_hex_lower(&hasher.finalize()))
     }
 }

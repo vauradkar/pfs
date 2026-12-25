@@ -182,8 +182,8 @@ impl Path {
     ///
     /// # Errors
     ///
-    /// Returns `Error::InvalidArgument` if `component` is not a single plain
-    /// path component. See [`validate_component`].
+    /// Returns `Error::InvalidArgument` if `component` is empty, `.`, `..`,
+    /// contains path separators, or is not a single plain path component.
     pub fn push(&mut self, component: &str) -> Result<(), Error> {
         validate_component(component)?;
         self.components.push(component.to_owned());
@@ -218,7 +218,8 @@ where
 
     /// Attempt to build a `Path` from a slice of components.
     ///
-    /// Each component is validated with [`validate_component`]. Returns
+    /// Each component must be a single plain path component (empty components,
+    /// `.`, `..`, and path separators are rejected). Returns
     /// `Error::InvalidArgument` on invalid components.
     fn try_from(components: &[T]) -> std::result::Result<Self, Self::Error> {
         let mut c = Vec::new();
@@ -369,7 +370,10 @@ mod tests {
     #[test]
     fn try_from_slice_rejects_escaping_components() {
         for c in ESCAPING_COMPONENTS {
-            assert!(Path::try_from(["a", c].as_slice()).is_err(), "accepted {c:?}");
+            assert!(
+                Path::try_from(["a", c].as_slice()).is_err(),
+                "accepted {c:?}"
+            );
         }
     }
 
@@ -394,7 +398,10 @@ mod tests {
 
         for c in ESCAPING_COMPONENTS {
             let value = serde_json::json!({ "components": ["a", c] });
-            assert!(Path::parse_from_json(Some(value)).is_err(), "accepted {c:?}");
+            assert!(
+                Path::parse_from_json(Some(value)).is_err(),
+                "accepted {c:?}"
+            );
         }
     }
 
